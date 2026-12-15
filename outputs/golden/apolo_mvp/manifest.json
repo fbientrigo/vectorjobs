@@ -1,11 +1,11 @@
 {
-  "snapshot_id": "apolo-mvp-real-demo-20260913T214800Z",
-  "built_at": "2026-09-13T21:48:00.105037+00:00",
-  "built_by": "build_golden_snapshot.py",
+  "snapshot_id": "apolo-mvp-real-demo-20260929T031148Z",
+  "built_at": "2026-09-29T03:11:48.815505+00:00",
+  "built_by": "scripts/build_golden_snapshot.py",
   "programs": [
+    "uchile-civind",
     "uchile-ingcivil",
-    "uls-civcomp",
-    "uchile-civind"
+    "uls-civcomp"
   ],
   "role_families_source": "C:\\Users\\Asus\\Documents\\code\\apolo\\vectorjobs\\data\\gold_contract\\job_market_gold_v0\\role_families.json",
   "notes": [

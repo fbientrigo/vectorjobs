@@ -1,17 +1,17 @@
 [
   {
+    "id": "uchile-civind",
+    "institution": "Universidad de Chile",
+    "career": "Ingenieria Civil Industrial"
+  },
+  {
     "id": "uchile-ingcivil",
     "institution": "Universidad de Chile",
-    "career": "Ingenieria Civil"
+    "career": "Ingeniería Civil"
   },
   {
     "id": "uls-civcomp",
     "institution": "Universidad de La Serena",
     "career": "Ingenieria Civil en Computacion e Informatica"
-  },
-  {
-    "id": "uchile-civind",
-    "institution": "Universidad de Chile",
-    "career": "Ingenieria Civil Industrial"
   }
 ]
