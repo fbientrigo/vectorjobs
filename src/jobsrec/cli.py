@@ -94,7 +94,7 @@ def build_silver_cmd(
 @click.option(
     "--max-rows",
     default=None,
-    type=int,
+    type=click.IntRange(min=0),
     help="Optional deterministic row cap (omit to process all rows).",
 )
 @click.option("--log-level", default="INFO", show_default=True)

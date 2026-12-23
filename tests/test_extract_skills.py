@@ -47,7 +47,7 @@ def test_java_does_not_match_javascript() -> None:
 
 def test_inglés_both_spellings() -> None:
     _, n1 = match_skills("Inglés avanzado")
-    _, n2 = match_skills("Inglés")
+    _, n2 = match_skills("Ingles")
     _, n3 = match_skills("English")
     assert "Inglés" in n1
     assert "Inglés" in n2

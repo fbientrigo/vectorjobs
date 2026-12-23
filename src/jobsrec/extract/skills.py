@@ -10,37 +10,39 @@ import re
 
 SKILL_DICT_VERSION = "v0.1"
 
-# (pattern, normalized_name) — order matters for overlapping patterns.
+# (literal_probe, pattern, normalized_name) — order matters for overlapping patterns.
 # More specific patterns (e.g. "power bi") come before generic substrings.
-_RAW_SKILLS: list[tuple[str, str]] = [
-    (r"\bpower\s*bi\b", "Power BI"),
-    (r"\bgoogle\s*workspace\b", "Google Workspace"),
-    (r"\bmicrosoft\s*office\b", "Microsoft Office"),
-    (r"\bms\s*office\b", "Microsoft Office"),
-    (r"\bpowerpoint\b", "PowerPoint"),
-    (r"\bword\b", "Word"),
-    (r"\bexcel\b", "Excel"),
-    (r"\boffice\b", "Microsoft Office"),
-    (r"\bsalesforce\b", "Salesforce"),
-    (r"\btableau\b", "Tableau"),
-    (r"\bsap\b", "SAP"),
-    (r"\berp\b", "ERP"),
-    (r"\bcrm\b", "CRM"),
-    (r"\bsql\b", "SQL"),
-    (r"\bpython\b", "Python"),
-    (r"\bjavascript\b", "JavaScript"),
-    (r"\bjava\b", "Java"),
-    (r"\bgit\b", "Git"),
-    (r"\baws\b", "AWS"),
-    (r"\bgcp\b", "GCP"),
-    (r"\bautocad\b", "AutoCAD"),
-    (r"\bingl[eé]s\b", "Inglés"),
-    (r"\benglish\b", "Inglés"),
+# literal_probe is a lowercase substring guaranteed to appear in any match so
+# non-matching text skips the regex check.
+_RAW_SKILLS: list[tuple[str, str, str]] = [
+    ("power", r"\bpower\s*bi\b", "Power BI"),
+    ("google", r"\bgoogle\s*workspace\b", "Google Workspace"),
+    ("microsoft", r"\bmicrosoft\s*office\b", "Microsoft Office"),
+    ("office", r"\bms\s*office\b", "Microsoft Office"),
+    ("powerpoint", r"\bpowerpoint\b", "PowerPoint"),
+    ("word", r"\bword\b", "Word"),
+    ("excel", r"\bexcel\b", "Excel"),
+    ("office", r"\boffice\b", "Microsoft Office"),
+    ("salesforce", r"\bsalesforce\b", "Salesforce"),
+    ("tableau", r"\btableau\b", "Tableau"),
+    ("sap", r"\bsap\b", "SAP"),
+    ("erp", r"\berp\b", "ERP"),
+    ("crm", r"\bcrm\b", "CRM"),
+    ("sql", r"\bsql\b", "SQL"),
+    ("python", r"\bpython\b", "Python"),
+    ("javascript", r"\bjavascript\b", "JavaScript"),
+    ("java", r"\bjava\b", "Java"),
+    ("git", r"\bgit\b", "Git"),
+    ("aws", r"\baws\b", "AWS"),
+    ("gcp", r"\bgcp\b", "GCP"),
+    ("autocad", r"\bautocad\b", "AutoCAD"),
+    ("ingl", r"\bingl[eé]s\b", "Inglés"),
+    ("english", r"\benglish\b", "Inglés"),
 ]
 
-_COMPILED: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(pattern, re.IGNORECASE), name)
-    for pattern, name in _RAW_SKILLS
+_COMPILED: list[tuple[str, re.Pattern[str], str]] = [
+    (probe, re.compile(pattern, re.IGNORECASE), name)
+    for probe, pattern, name in _RAW_SKILLS
 ]
 
 
@@ -51,11 +53,12 @@ def match_skills(text: str) -> tuple[list[str], list[str]]:
     """
     if not text:
         return [], []
+    text_lower = text.lower()
     raw_matches: list[str] = []
     normalized: list[str] = []
     seen: set[str] = set()
-    for pattern, name in _COMPILED:
-        if name in seen:
+    for probe, pattern, name in _COMPILED:
+        if name in seen or probe not in text_lower:
             continue
         m = pattern.search(text)
         if m:

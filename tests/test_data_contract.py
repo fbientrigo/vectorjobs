@@ -7,10 +7,8 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from jobsrec.data.load import ParsedCompany, build_silver, load_bronze_sqlite, parse_company, strip_html
+from jobsrec.data.load import build_silver, load_bronze_sqlite, parse_company, strip_html
 from jobsrec.data.schema import (
-    BRONZE_JOBS_REQUIRED,
-    BRONZE_OBSERVATIONS_REQUIRED,
     SILVER_REQUIRED,
     SILVER_SCHEMA_VERSION,
     assert_columns,
@@ -80,20 +78,13 @@ def make_bronze_db(path: Path) -> None:
     con.close()
 
 
-def test_schema_validator_accepts_bronze_columns() -> None:
-    jobs = pd.DataFrame(columns=list(BRONZE_JOBS_REQUIRED) + ["extra"])
-    observations = pd.DataFrame(columns=list(BRONZE_OBSERVATIONS_REQUIRED))
+def test_schema_validator_checks_silver_columns() -> None:
+    silver = pd.DataFrame(columns=list(SILVER_REQUIRED) + ["extra"])
+    assert validate_columns(silver, SILVER_REQUIRED, source="silver").valid
 
-    assert validate_columns(jobs, BRONZE_JOBS_REQUIRED, source="jobs").valid
-    assert validate_columns(
-        observations, BRONZE_OBSERVATIONS_REQUIRED, source="job_observations"
-    ).valid
-
-
-def test_schema_validator_reports_missing_columns() -> None:
-    df = pd.DataFrame({"id": ["1"]})
+    incomplete = pd.DataFrame({"job_id": ["1"]})
     with pytest.raises(ValueError, match="title"):
-        assert_columns(df, BRONZE_JOBS_REQUIRED, source="jobs")
+        assert_columns(incomplete, SILVER_REQUIRED, source="silver")
 
 
 def test_build_silver_from_sqlite(tmp_path: Path) -> None:
@@ -156,6 +147,11 @@ def test_parse_company_confidential_fallback() -> None:
     assert pc.confidential is True
     assert not pc.parse_error
 
+    pc_blank = parse_company("{'denominacion': '   ', 'confidencial': True}")
+    assert pc_blank.name == "Confidencial"
+    assert pc_blank.confidential is True
+    assert not pc_blank.parse_error
+
 
 def test_parse_company_nombre_fallback() -> None:
     pc = parse_company("{'nombre': 'Legacy Name', 'confidencial': False}")
@@ -181,4 +177,48 @@ def test_load_bronze_sqlite_errors_on_missing_file_or_tables(tmp_path: Path) -> 
 
     with pytest.raises(ValueError, match="missing required tables"):
         load_bronze_sqlite(bad_db)
+
+
+def test_build_silver_handles_empty_bronze_db(tmp_path: Path) -> None:
+    db_path = tmp_path / "empty.db"
+    out_dir = tmp_path / "silver_empty"
+    con = sqlite3.connect(db_path)
+    con.executescript(
+        """
+        create table jobs (
+            id text primary key,
+            title text,
+            company text,
+            location text,
+            description text,
+            status text
+        );
+        create table job_observations (
+            job_id text,
+            crawl_id integer,
+            seen_at timestamp,
+            primary key (job_id, crawl_id)
+        );
+        create table crawl_runs (
+            id integer primary key,
+            started_at timestamp
+        );
+        """
+    )
+    con.commit()
+    con.close()
+
+    result = build_silver(db_path, out_dir)
+    silver = pd.read_parquet(result.output_path)
+    manifest = json.loads(result.manifest_path.read_text(encoding="utf-8"))
+
+    assert result.input_rows == 0
+    assert result.output_rows == 0
+    assert len(silver) == 0
+    assert list(silver.columns) == list(SILVER_REQUIRED)
+    assert manifest["source_tables"] == {
+        "jobs": 0,
+        "job_observations": 0,
+        "crawl_runs": 0,
+    }
 

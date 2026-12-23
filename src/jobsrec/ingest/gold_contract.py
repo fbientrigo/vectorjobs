@@ -16,6 +16,7 @@ are marked ``confidence="low"``.
 from __future__ import annotations
 
 import json
+import math
 import numbers
 import unicodedata
 from collections import Counter
@@ -143,30 +144,48 @@ def _normalize_title(text: str) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
 
 
+_MIN_UNIX_MS = 10**11  # ~1973-03-03 in Unix ms; rejects years, 0, and Unix seconds
+
+
+def _unix_ms_to_period(value: float) -> str | None:
+    if not math.isfinite(value) or value < _MIN_UNIX_MS:
+        return None
+    try:
+        return datetime.fromtimestamp(int(value) / 1000.0, tz=timezone.utc).strftime("%Y-%m")
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
 def _parse_period_value(value: Any) -> str | None:
     """Parse an ISO timestamp string or legacy Unix-ms number into ``YYYY-MM``."""
     if value is None or isinstance(value, bool) or value is pd.NA or value is pd.NaT:
         return None
     if isinstance(value, (pd.Timestamp, datetime)):
-        return None if pd.isna(value) else value.strftime("%Y-%m")
+        if pd.isna(value):
+            return None
+        dt = value.astimezone(timezone.utc) if value.tzinfo is not None else value
+        return dt.strftime("%Y-%m")
     if isinstance(value, numbers.Real):
         if pd.isna(value):
             return None
-        try:
-            return datetime.fromtimestamp(int(value) / 1000.0, tz=timezone.utc).strftime("%Y-%m")
-        except (ValueError, TypeError, OverflowError, OSError):
-            return None
+        return _unix_ms_to_period(float(value))
     text = _clean_str(value)
     if not text:
         return None
     try:
-        return datetime.fromisoformat(text).strftime("%Y-%m")
+        dt = datetime.fromisoformat(text)
     except ValueError:
-        pass
+        dt = None
+    if dt is not None:
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc)
+        return dt.strftime("%Y-%m")
     try:
-        return datetime.fromtimestamp(int(float(text)) / 1000.0, tz=timezone.utc).strftime("%Y-%m")
-    except (ValueError, TypeError, OverflowError, OSError):
-        pass
+        numeric = float(text)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        return _unix_ms_to_period(numeric)
     ts = pd.to_datetime(text, utc=True, errors="coerce")
     return None if pd.isna(ts) else ts.strftime("%Y-%m")
 
@@ -320,7 +339,7 @@ def _build_role_families(prepared: Sequence[_PreparedRow]) -> dict[str, Any]:
                 bucket["count"] += 1
                 if row.title and len(bucket["titles"]) < 5 and row.title not in bucket["titles"]:
                     bucket["titles"].append(row.title)
-                for skill in row.skills:
+                for skill in dict.fromkeys(row.skills):
                     bucket["skills"][skill] += 1
                 if (
                     row.location
@@ -363,8 +382,11 @@ def build_gold_contract(
     max_rows: int | None = None,
 ) -> dict[str, Any]:
     """Build the JobMarketGold v0 contract; returns the manifest dict."""
+    if max_rows is not None and max_rows < 0:
+        raise ValueError("max_rows must be >= 0")
+
     df = pd.read_parquet(silver_path)
-    if max_rows is not None and max_rows >= 0:
+    if max_rows is not None:
         df = df.head(max_rows)  # deterministic sample, no shuffle
 
     out = Path(out_dir)

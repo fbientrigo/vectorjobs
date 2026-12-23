@@ -7,11 +7,13 @@ import sqlite3
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from jobsrec.data.load import build_silver
 from jobsrec.ingest.gold_contract import (
     RETRIEVAL_CORPUS_COLUMNS,
     SKILL_SHARE_COLUMNS,
+    _parse_period_value,
     build_gold_contract,
 )
 
@@ -283,4 +285,56 @@ def test_gold_contract_handles_empty_silver(tmp_path: Path) -> None:
     assert manifest["row_count"] == 0
     assert list(pd.read_parquet(out / "retrieval_corpus.parquet").columns) == RETRIEVAL_CORPUS_COLUMNS
     assert list(pd.read_parquet(out / "skill_share_by_period.parquet").columns) == SKILL_SHARE_COLUMNS
+
+
+def test_parse_period_value_rejects_bogus_numbers_and_normalizes_utc() -> None:
+    assert _parse_period_value("2026") is None
+    assert _parse_period_value("0") is None
+    assert _parse_period_value(1704067200) is None
+    assert _parse_period_value("1704067200") is None
+    assert _parse_period_value(1704067200000) == "2024-01"
+    assert _parse_period_value("2026-03-31T23:30:00-03:00") == "2026-04"
+
+
+def test_build_gold_contract_rejects_negative_max_rows(tmp_path: Path) -> None:
+    silver = tmp_path / "silver.parquet"
+    _synthetic_silver().to_parquet(silver, index=False)
+
+    with pytest.raises(ValueError, match="max_rows must be >= 0"):
+        build_gold_contract(silver, tmp_path / "out", max_rows=-1)
+
+
+def test_role_families_deduplicates_repeated_skills_per_posting(tmp_path: Path) -> None:
+    silver = tmp_path / "silver.parquet"
+    pd.DataFrame(
+        [
+            {
+                "job_id": "1",
+                "title": "Desarrollador Backend",
+                "description_text": "Backend",
+                "skills_text": "Python, Python, Python",
+                "first_seen_at": "2026-04-01T10:00:00Z",
+            },
+            {
+                "job_id": "2",
+                "title": "Desarrollador Backend",
+                "description_text": "Backend",
+                "skills_text": "SQL",
+                "first_seen_at": "2026-04-01T10:00:00Z",
+            },
+            {
+                "job_id": "3",
+                "title": "Desarrollador Backend",
+                "description_text": "Backend",
+                "skills_text": "SQL",
+                "first_seen_at": "2026-04-01T10:00:00Z",
+            },
+        ]
+    ).to_parquet(silver, index=False)
+    out = tmp_path / "out"
+
+    build_gold_contract(silver, out)
+    role_families = json.loads((out / "role_families.json").read_text(encoding="utf-8"))
+    by_id = {f["role_family_id"]: f for f in role_families["role_families"]}
+    assert by_id["computing_software"]["skills"] == ["SQL", "Python"]
 

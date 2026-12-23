@@ -14,23 +14,6 @@ BRONZE_REQUIRED_TABLES: tuple[str, ...] = (
     "crawl_runs",
 )
 
-BRONZE_JOBS_REQUIRED: tuple[str, ...] = (
-    "id",
-    "title",
-    "company",
-    "location",
-    "description",
-    "status",
-)
-
-BRONZE_OBSERVATIONS_REQUIRED: tuple[str, ...] = (
-    "job_id",
-    "crawl_id",
-    "seen_at",
-)
-
-BRONZE_CRAWL_RUNS_REQUIRED: tuple[str, ...] = ("id", "started_at")
-
 SILVER_SCHEMA_VERSION = "0.2.0"
 
 SILVER_REQUIRED: tuple[str, ...] = (

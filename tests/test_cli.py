@@ -135,3 +135,26 @@ def test_cli_build_gold_contract_respects_max_rows_and_short_aliases(tmp_path: P
     payload = json.loads(res.output)
     assert payload["row_count"] == 3
     assert len(pd.read_parquet(gold_dir / "retrieval_corpus.parquet")) == 3
+
+
+def test_cli_build_gold_contract_rejects_negative_max_rows(tmp_path: Path) -> None:
+    silver = tmp_path / "silver.parquet"
+    pd.DataFrame(columns=["job_id", "title", "description_text", "skills_text"]).to_parquet(
+        silver, index=False
+    )
+
+    runner = CliRunner()
+    res = runner.invoke(
+        main,
+        [
+            "build-gold-contract",
+            "--silver",
+            str(silver),
+            "--out",
+            str(tmp_path / "gold"),
+            "--max-rows",
+            "-1",
+        ],
+    )
+    assert res.exit_code != 0
+    assert "not in the range" in res.output

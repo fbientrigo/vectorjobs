@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import logging
 import re
@@ -84,11 +85,13 @@ def parse_company(value: object) -> ParsedCompany:
     if not isinstance(parsed, dict):
         return ParsedCompany(raw, None, raw, "", "", "", True)
     confidential = parsed.get("confidencial")
-    name = parsed.get("denominacion") or parsed.get("nombre") or parsed.get("name") or ""
+    name = str(
+        parsed.get("denominacion") or parsed.get("nombre") or parsed.get("name") or ""
+    ).strip()
     if not name and confidential is True:
         name = "Confidencial"
     return ParsedCompany(
-        name=str(name).strip(),
+        name=name,
         confidential=confidential if isinstance(confidential, bool) else None,
         raw=raw,
         city=str(parsed.get("ciudad") or "").strip(),
@@ -104,7 +107,7 @@ def load_bronze_sqlite(input_db: Path | str) -> tuple[pd.DataFrame, dict[str, in
     if not input_db.exists():
         raise FileNotFoundError(f"SQLite bronze DB not found at {input_db}")
 
-    with sqlite3.connect(input_db) as con:
+    with contextlib.closing(sqlite3.connect(input_db)) as con:
         tables = {
             row[0]
             for row in con.execute(
@@ -150,7 +153,6 @@ def load_bronze_sqlite(input_db: Path | str) -> tuple[pd.DataFrame, dict[str, in
 def build_silver(
     input_db: Path | str,
     output_dir: Path | str,
-    config: dict[str, Any] | None = None,
 ) -> SilverResult:
     """Build silver Parquet from the official scraper SQLite bronze DB."""
     output_dir = Path(output_dir)
@@ -172,15 +174,17 @@ def build_silver(
     rows["company_parse_error"] = [c.parse_error for c in company]
     rows["location"] = rows["location"].where(rows["location"].notna(), None)
     rows["skills_text"] = ""
-    rows["job_card_text"] = rows.apply(
-        lambda row: build_job_card_text(
-            title=row["title"],
-            description=row["description_text"],
-            location=str(row["location"] or ""),
+    rows["job_card_text"] = [
+        build_job_card_text(
+            title=title,
+            description=description,
+            location=str(location or ""),
             skills_text="",
-        ),
-        axis=1,
-    )
+        )
+        for title, description, location in zip(
+            rows["title"], rows["description_text"], rows["location"]
+        )
+    ]
     rows = rows[
         rows["title"].str.strip().ne("") | rows["description_text"].str.strip().ne("")
     ].copy()
@@ -199,7 +203,6 @@ def build_silver(
         output_rows=len(silver),
         input_path=str(input_db),
         output_path=str(output_path),
-        config=config or {},
         source_stats=source_stats,
     )
     manifest_path = output_dir / "manifest.json"
@@ -214,7 +217,6 @@ def _make_manifest(
     output_rows: int,
     input_path: str,
     output_path: str,
-    config: dict[str, Any],
     source_stats: dict[str, int],
 ) -> dict[str, Any]:
     return {
@@ -226,14 +228,8 @@ def _make_manifest(
         "output_rows": output_rows,
         "input_path": input_path,
         "output_path": output_path,
-        "config": config,
         "source_tables": source_stats,
         "skills_source": "none",
         "skills_note": "Bronze source has no skills table yet; skills_text is kept empty for downstream compatibility.",
         "silver_columns": list(SILVER_REQUIRED),
     }
-
-
-def write_manifest(path: Path, manifest: dict[str, Any]) -> None:
-    """Write *manifest* dict as pretty-printed JSON to *path*."""
-    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
