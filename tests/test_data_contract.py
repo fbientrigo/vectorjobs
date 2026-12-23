@@ -7,8 +7,7 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from jobsrec.data.load import build_silver
-from jobsrec.data.load import ParsedCompany, parse_company
+from jobsrec.data.load import ParsedCompany, build_silver, load_bronze_sqlite, parse_company, strip_html
 from jobsrec.data.schema import (
     BRONZE_JOBS_REQUIRED,
     BRONZE_OBSERVATIONS_REQUIRED,
@@ -162,3 +161,24 @@ def test_parse_company_nombre_fallback() -> None:
     pc = parse_company("{'nombre': 'Legacy Name', 'confidencial': False}")
     assert pc.name == "Legacy Name"
     assert not pc.parse_error
+
+
+def test_strip_html_handles_none_and_markup() -> None:
+    assert strip_html(None) == ""
+    assert strip_html(float("nan")) == ""
+    assert strip_html("<div>Hello <b>world</b> !</div>") == "Hello world!"
+
+
+def test_load_bronze_sqlite_errors_on_missing_file_or_tables(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_bronze_sqlite(tmp_path / "does_not_exist.db")
+
+    bad_db = tmp_path / "incomplete.db"
+    con = sqlite3.connect(bad_db)
+    con.execute("create table jobs (id text primary key)")
+    con.commit()
+    con.close()
+
+    with pytest.raises(ValueError, match="missing required tables"):
+        load_bronze_sqlite(bad_db)
+

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jobsrec"
 version = "0.1.0"
-description = "LinkedIn job-skill recommendation – TF-IDF baseline (Milestone 0)"
+description = "Bronze SQLite to Silver Parquet and JobMarketGold v0 data bridge for Apolo"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -14,13 +14,7 @@ authors = [{ name = "Your Name", email = "you@example.com" }]
 dependencies = [
     "pandas>=2.0",
     "pyarrow>=14.0",
-    "scikit-learn>=1.4",
-    "pyyaml>=6.0",
     "click>=8.1",
-    "scipy>=1.11",
-    "matplotlib>=3.8",
-    "adjustText>=1.1",
-    "plotly>=6.8",
 ]
 
 [project.optional-dependencies]
@@ -34,6 +28,7 @@ jobsrec = "jobsrec.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+include = ["jobsrec*"]
 
 [tool.setuptools.package-dir]
 "" = "src"

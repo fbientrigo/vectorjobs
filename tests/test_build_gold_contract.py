@@ -239,3 +239,48 @@ def test_gold_contract_reads_description_text_and_last_seen_at_fallback(tmp_path
     assert "Experiencia en SQL y cadena de suministro." in corpus.loc[0, "text"]
     metadata = json.loads(corpus.loc[0, "metadata_json"])
     assert metadata["period"] == "2026-04"
+
+
+def test_gold_contract_defaults_to_all_rows_and_honors_explicit_skills(tmp_path: Path) -> None:
+    silver = tmp_path / "silver.parquet"
+    rows = [
+        {
+            "job_id": f"id-{i}",
+            "title": "Desarrollador Backend",
+            "description_text": "Trabajo general sin keywords.",
+            "skills_text": "Rust, Go" if i == 0 else "",
+            "job_card_text": f"Title: Desarrollador Backend #{i}",
+            "location": "",
+            "company_region": "Region Metropolitana",
+            "first_seen_at": "2026-04-01T10:00:00Z",
+        }
+        for i in range(520)
+    ]
+    pd.DataFrame(rows).to_parquet(silver, index=False)
+    out = tmp_path / "out"
+
+    manifest = build_gold_contract(silver, out)
+    assert manifest["row_count"] == 520
+
+    corpus = pd.read_parquet(out / "retrieval_corpus.parquet")
+    assert len(corpus) == 520
+    first_meta = json.loads(corpus.loc[0, "metadata_json"])
+    assert first_meta["skills"] == ["Rust", "Go"]
+
+    skills = pd.read_parquet(out / "skill_share_by_period.parquet")
+    assert set(skills["skill_name"]) == {"Rust", "Go"}
+    assert (skills["posting_count"] == 520).all()
+
+
+def test_gold_contract_handles_empty_silver(tmp_path: Path) -> None:
+    silver = tmp_path / "empty.parquet"
+    pd.DataFrame(columns=["job_id", "title", "description_text", "skills_text"]).to_parquet(
+        silver, index=False
+    )
+    out = tmp_path / "out_empty"
+
+    manifest = build_gold_contract(silver, out)
+    assert manifest["row_count"] == 0
+    assert list(pd.read_parquet(out / "retrieval_corpus.parquet").columns) == RETRIEVAL_CORPUS_COLUMNS
+    assert list(pd.read_parquet(out / "skill_share_by_period.parquet").columns) == SKILL_SHARE_COLUMNS
+

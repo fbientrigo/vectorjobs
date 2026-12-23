@@ -4,21 +4,23 @@ JobMarketGold v0 producer — builds a RAG-ready contract from silver jobs.
 Reads ``data/silver/jobs.parquet`` and emits the four-file contract under
 ``data/gold_contract/job_market_gold_v0/``:
 
-* ``retrieval_corpus.parquet``      — one row per sampled posting
+* ``retrieval_corpus.parquet``      — one row per posting
 * ``skill_share_by_period.parquet`` — skill prevalence per period (low-confidence)
 * ``role_families.json``            — deterministic keyword grouping of titles
 * ``dataset_manifest.json``         — provenance + artifact list
 
-This is a sibling of ``populares.py`` (different source/schema); it does not
-share that code path. Temporal coverage in silver is thin, so trend/period and
-role-family signals are marked ``confidence="low"``.
+Temporal coverage in silver is thin, so trend/period and role-family signals
+are marked ``confidence="low"``.
 """
 
 from __future__ import annotations
 
 import json
+import numbers
 import unicodedata
 from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,7 @@ from typing import Any
 import pandas as pd
 
 from jobsrec.extract.skills import match_skills
+from jobsrec.text.job_card import build_job_card_text
 
 SCHEMA_VERSION = "0.0.1"
 SOURCE_NAME = "apolo_scraper_cl_job_postings"  # real Chilean postings; see docs/specs/01_data_contract.md
@@ -102,9 +105,24 @@ ROLE_FAMILY_RULES: dict[str, dict[str, Any]] = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedRow:
+    """Single-pass extracted representation of one silver job posting."""
+
+    doc_id: str
+    title: str
+    text: str
+    url: str | None
+    location: str
+    work_type: str
+    experience: str
+    skills: tuple[str, ...]
+    period: str
+
+
 def _clean_str(value: Any) -> str:
     """Coerce a possibly-missing cell to a stripped string ('' for NaN/None)."""
-    if value is None:
+    if value is None or value is pd.NA or value is pd.NaT:
         return ""
     if isinstance(value, float) and pd.isna(value):
         return ""
@@ -119,24 +137,6 @@ def _split_skills(skills_text: Any) -> list[str]:
     return [s.strip() for s in raw.split(",") if s.strip()]
 
 
-def _row_skills(row: pd.Series) -> list[str]:
-    """Real skills for one posting. ``skills_text`` is always empty in this
-    dataset (bronze has no skills table yet — see docs/specs/01_data_contract.md),
-    so fall back to a small deterministic regex detector over the real posting
-    description (jobsrec.extract.skills) rather than leaving skills empty.
-    """
-    explicit = _split_skills(row.get("skills_text"))
-    if explicit:
-        return explicit
-    description = _clean_str(row.get("description_text")) or _clean_str(row.get("description"))
-    _, detected = match_skills(description)
-    return detected
-
-
-def _row_location(row: pd.Series) -> str:
-    return _clean_str(row.get("location")) or _clean_str(row.get("company_region"))
-
-
 def _normalize_title(text: str) -> str:
     """Lowercase and strip diacritics so Spanish accents match ASCII keywords."""
     decomposed = unicodedata.normalize("NFKD", text)
@@ -145,114 +145,163 @@ def _normalize_title(text: str) -> str:
 
 def _parse_period_value(value: Any) -> str | None:
     """Parse an ISO timestamp string or legacy Unix-ms number into ``YYYY-MM``."""
-    if value is None or isinstance(value, bool):
+    if value is None or isinstance(value, bool) or value is pd.NA or value is pd.NaT:
         return None
     if isinstance(value, (pd.Timestamp, datetime)):
         return None if pd.isna(value) else value.strftime("%Y-%m")
-    if pd.api.types.is_number(value):
+    if isinstance(value, numbers.Real):
         if pd.isna(value):
             return None
         try:
-            ts = pd.to_datetime(int(float(value)), unit="ms", utc=True)
-        except (ValueError, TypeError, OverflowError):
+            return datetime.fromtimestamp(int(value) / 1000.0, tz=timezone.utc).strftime("%Y-%m")
+        except (ValueError, TypeError, OverflowError, OSError):
             return None
-        return None if pd.isna(ts) else ts.strftime("%Y-%m")
     text = _clean_str(value)
     if not text:
         return None
-    ts = pd.to_datetime(text, utc=True, errors="coerce")
-    if not pd.isna(ts):
-        return ts.strftime("%Y-%m")
     try:
-        ts = pd.to_datetime(int(float(text)), unit="ms", utc=True)
-    except (ValueError, TypeError, OverflowError):
-        return None
+        return datetime.fromisoformat(text).strftime("%Y-%m")
+    except ValueError:
+        pass
+    try:
+        return datetime.fromtimestamp(int(float(text)) / 1000.0, tz=timezone.utc).strftime("%Y-%m")
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    ts = pd.to_datetime(text, utc=True, errors="coerce")
     return None if pd.isna(ts) else ts.strftime("%Y-%m")
 
 
-def _period_for(row_or_value: Any) -> str:
+def _period_from_values(first_seen: Any, last_seen: Any, listed_time: Any) -> str:
     """Month string ``YYYY-MM`` from ``first_seen_at`` / ``last_seen_at`` / ``listed_time``."""
-    if isinstance(row_or_value, (pd.Series, dict)):
-        for col in ("first_seen_at", "last_seen_at", "listed_time"):
-            period = _parse_period_value(row_or_value.get(col))
-            if period is not None:
-                return period
-        return "unknown"
-    return _parse_period_value(row_or_value) or "unknown"
+    for candidate in (first_seen, last_seen, listed_time):
+        period = _parse_period_value(candidate)
+        if period is not None:
+            return period
+    return "unknown"
 
 
-def _row_text(row: pd.Series) -> str:
-    """Prefer the precomputed job_card_text; fall back to the builder."""
-    precomputed = _clean_str(row.get("job_card_text"))
-    if precomputed:
-        return precomputed
-    from jobsrec.text.job_card import build_job_card_text
+def _prepare_rows(df: pd.DataFrame) -> list[_PreparedRow]:
+    """Precompute cleaned fields, period, skills, and card text in a single itertuples pass."""
+    col_idx = {col: idx + 1 for idx, col in enumerate(df.columns)}
+    i_job_id = col_idx.get("job_id")
+    i_title = col_idx.get("title")
+    i_skills_text = col_idx.get("skills_text")
+    i_desc_text = col_idx.get("description_text")
+    i_desc = col_idx.get("description")
+    i_job_card = col_idx.get("job_card_text")
+    i_url = col_idx.get("application_url")
+    i_location = col_idx.get("location")
+    i_region = col_idx.get("company_region")
+    i_work_type = col_idx.get("formatted_work_type")
+    i_experience = col_idx.get("formatted_experience_level")
+    i_first_seen = col_idx.get("first_seen_at")
+    i_last_seen = col_idx.get("last_seen_at")
+    i_listed_time = col_idx.get("listed_time")
 
-    return build_job_card_text(
-        title=_clean_str(row.get("title")),
-        description=_clean_str(row.get("description_text")) or _clean_str(row.get("description")),
-        experience=_clean_str(row.get("formatted_experience_level")),
-        work_type=_clean_str(row.get("formatted_work_type")),
-        location=_clean_str(row.get("location")),
-        skills_text=_clean_str(row.get("skills_text")),
-    )
-
-
-def _build_retrieval_corpus(df: pd.DataFrame) -> pd.DataFrame:
-    rows: list[dict[str, Any]] = []
-    for _, row in df.iterrows():
-        doc_id = _clean_str(row.get("job_id")) or str(row.name)
-        url = _clean_str(row.get("application_url"))
-        metadata = {
-            "location": _row_location(row),
-            "work_type": _clean_str(row.get("formatted_work_type")),
-            "experience": _clean_str(row.get("formatted_experience_level")),
-            "skills": _row_skills(row),
-            "period": _period_for(row),
-        }
-        rows.append(
-            {
-                "chunk_id": f"{doc_id}-0",
-                "doc_id": doc_id,
-                "title": _clean_str(row.get("title")),
-                "text": _row_text(row),
-                "source_name": SOURCE_NAME,
-                "url": url or None,
-                "section_type": "job_posting",
-                "metadata_json": json.dumps(metadata, ensure_ascii=False),
-            }
+    prepared: list[_PreparedRow] = []
+    for tup in df.itertuples(index=True, name=None):
+        doc_id = (_clean_str(tup[i_job_id]) if i_job_id is not None else "") or str(tup[0])
+        title = _clean_str(tup[i_title]) if i_title is not None else ""
+        description = (
+            (_clean_str(tup[i_desc_text]) if i_desc_text is not None else "")
+            or (_clean_str(tup[i_desc]) if i_desc is not None else "")
         )
+        skills_raw = _clean_str(tup[i_skills_text]) if i_skills_text is not None else ""
+        if skills_raw:
+            skills = tuple(_split_skills(skills_raw))
+        else:
+            _, detected = match_skills(description)
+            skills = tuple(detected)
+
+        location_raw = _clean_str(tup[i_location]) if i_location is not None else ""
+        location = location_raw or (_clean_str(tup[i_region]) if i_region is not None else "")
+        work_type = _clean_str(tup[i_work_type]) if i_work_type is not None else ""
+        experience = _clean_str(tup[i_experience]) if i_experience is not None else ""
+        url = (_clean_str(tup[i_url]) if i_url is not None else "") or None
+        period = _period_from_values(
+            tup[i_first_seen] if i_first_seen is not None else None,
+            tup[i_last_seen] if i_last_seen is not None else None,
+            tup[i_listed_time] if i_listed_time is not None else None,
+        )
+
+        text = _clean_str(tup[i_job_card]) if i_job_card is not None else ""
+        if not text:
+            text = build_job_card_text(
+                title=title,
+                description=description,
+                experience=experience,
+                work_type=work_type,
+                location=location_raw,
+                skills_text=skills_raw,
+            )
+
+        prepared.append(
+            _PreparedRow(
+                doc_id=doc_id,
+                title=title,
+                text=text,
+                url=url,
+                location=location,
+                work_type=work_type,
+                experience=experience,
+                skills=skills,
+                period=period,
+            )
+        )
+    return prepared
+
+
+def _build_retrieval_corpus(prepared: Sequence[_PreparedRow]) -> pd.DataFrame:
+    rows = [
+        {
+            "chunk_id": f"{row.doc_id}-0",
+            "doc_id": row.doc_id,
+            "title": row.title,
+            "text": row.text,
+            "source_name": SOURCE_NAME,
+            "url": row.url,
+            "section_type": "job_posting",
+            "metadata_json": json.dumps(
+                {
+                    "location": row.location,
+                    "work_type": row.work_type,
+                    "experience": row.experience,
+                    "skills": list(row.skills),
+                    "period": row.period,
+                },
+                ensure_ascii=False,
+            ),
+        }
+        for row in prepared
+    ]
     return pd.DataFrame(rows, columns=RETRIEVAL_CORPUS_COLUMNS)
 
 
-def _build_skill_share(df: pd.DataFrame) -> pd.DataFrame:
-    # postings per period, and per-(period, skill) evidence counts
+def _build_skill_share(prepared: Sequence[_PreparedRow]) -> pd.DataFrame:
     postings_per_period: Counter[str] = Counter()
     evidence: Counter[tuple[str, str]] = Counter()
-    for _, row in df.iterrows():
-        period = _period_for(row)
-        postings_per_period[period] += 1
-        for skill in set(_row_skills(row)):
-            evidence[(period, skill)] += 1
+    for row in prepared:
+        postings_per_period[row.period] += 1
+        for skill in set(row.skills):
+            evidence[(row.period, skill)] += 1
 
-    rows: list[dict[str, Any]] = []
-    for (period, skill), evidence_count in sorted(evidence.items()):
-        posting_count = postings_per_period[period]
-        rows.append(
-            {
-                "period": period,
-                "skill_name": skill,
-                "skill_share": evidence_count / posting_count if posting_count else 0.0,
-                "posting_count": posting_count,
-                "evidence_count": evidence_count,
-                "confidence": "low",
-            }
-        )
+    rows = [
+        {
+            "period": period,
+            "skill_name": skill,
+            "skill_share": evidence_count / postings_per_period[period]
+            if postings_per_period[period]
+            else 0.0,
+            "posting_count": postings_per_period[period],
+            "evidence_count": evidence_count,
+            "confidence": "low",
+        }
+        for (period, skill), evidence_count in sorted(evidence.items())
+    ]
     return pd.DataFrame(rows, columns=SKILL_SHARE_COLUMNS)
 
 
-def _build_role_families(df: pd.DataFrame) -> dict[str, Any]:
-    # accumulate per family
+def _build_role_families(prepared: Sequence[_PreparedRow]) -> dict[str, Any]:
     acc: dict[str, dict[str, Any]] = {
         fam_id: {
             "titles": [],
@@ -263,23 +312,25 @@ def _build_role_families(df: pd.DataFrame) -> dict[str, Any]:
         for fam_id in ROLE_FAMILY_RULES
     }
 
-    for _, row in df.iterrows():
-        title = _clean_str(row.get("title"))
-        title_norm = _normalize_title(title)
+    for row in prepared:
+        title_norm = _normalize_title(row.title)
         for fam_id, rule in ROLE_FAMILY_RULES.items():
             if any(kw in title_norm for kw in rule["keywords"]):
                 bucket = acc[fam_id]
                 bucket["count"] += 1
-                if title and title not in bucket["titles"]:
-                    bucket["titles"].append(title)
-                for skill in _row_skills(row):
+                if row.title and len(bucket["titles"]) < 5 and row.title not in bucket["titles"]:
+                    bucket["titles"].append(row.title)
+                for skill in row.skills:
                     bucket["skills"][skill] += 1
-                loc = _row_location(row)
-                if loc and loc not in bucket["locations"]:
-                    bucket["locations"].append(loc)
+                if (
+                    row.location
+                    and len(bucket["locations"]) < 10
+                    and row.location not in bucket["locations"]
+                ):
+                    bucket["locations"].append(row.location)
                 break  # first match wins
 
-    total_postings = len(df)
+    total_postings = len(prepared)
     families = []
     for fam_id, rule in ROLE_FAMILY_RULES.items():
         bucket = acc[fam_id]
@@ -309,7 +360,7 @@ def _build_role_families(df: pd.DataFrame) -> dict[str, Any]:
 def build_gold_contract(
     silver_path: str | Path,
     out_dir: str | Path,
-    max_rows: int = 500,
+    max_rows: int | None = None,
 ) -> dict[str, Any]:
     """Build the JobMarketGold v0 contract; returns the manifest dict."""
     df = pd.read_parquet(silver_path)
@@ -319,9 +370,10 @@ def build_gold_contract(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
-    retrieval_corpus = _build_retrieval_corpus(df)
-    skill_share = _build_skill_share(df)
-    role_families = _build_role_families(df)
+    prepared = _prepare_rows(df)
+    retrieval_corpus = _build_retrieval_corpus(prepared)
+    skill_share = _build_skill_share(prepared)
+    role_families = _build_role_families(prepared)
 
     retrieval_corpus.to_parquet(out / "retrieval_corpus.parquet", index=False)
     skill_share.to_parquet(out / "skill_share_by_period.parquet", index=False)
@@ -342,8 +394,7 @@ def build_gold_contract(
         "source": str(silver_path),
         "created_at": created_at,
         "row_count": int(len(retrieval_corpus)),
-        # ponytail: thin temporal coverage -> pinned low; upgrade path is
-        # compute_temporal_audit() in jobsrec/trends/temporal.py.
+        # ponytail: thin temporal coverage -> pinned low.
         "temporal_confidence": "low",
         "build_mode": "mvp",
         "artifacts": artifacts,
