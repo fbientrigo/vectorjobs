@@ -17,7 +17,7 @@ import requests
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s - %(message)s")
 logger = logging.getLogger("llm_labeler")
 
-GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
 DEFAULT_MODEL = "gemini-1.5-flash"
 
@@ -65,8 +65,11 @@ SCHEMA_RESPONSE_CONFIG = {
 
 def call_gemini_api(api_key: str, model: str, prompt: str, system_instruction: str) -> dict:
     """Call Gemini API with system instructions and JSON output schema constraints."""
-    url = GEMINI_API_URL.format(model=model, api_key=api_key)
-    headers = {"Content-Type": "application/json"}
+    url = GEMINI_API_URL.format(model=model)
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
     
     payload = {
         "contents": [
@@ -100,11 +103,11 @@ def call_gemini_api(api_key: str, model: str, prompt: str, system_instruction: s
                 time.sleep(backoff)
                 backoff *= 2
             else:
-                logger.error(f"API Error {response.status_code}: {response.text}")
+                logger.error("API Error %s (response body omitted)", response.status_code)
                 time.sleep(backoff)
                 backoff *= 2
         except Exception as e:
-            logger.error(f"Request failed: {e}")
+            logger.error("Request failed (%s)", type(e).__name__)
             time.sleep(backoff)
             backoff *= 2
             
@@ -116,15 +119,17 @@ def main():
     parser.add_argument("--input", type=str, default="data/silver/agent_labeling/agent_labeling_pack.jsonl", help="Path to agent_labeling_pack.jsonl")
     parser.add_argument("--output", type=str, default="data/silver/agent_labeling/model_labeled_candidates.jsonl", help="Destination path for labeled outputs")
     parser.add_argument("--limit", type=int, default=None, help="Limit number of lines to process")
-    parser.add_argument("--api-key", type=str, default=None, help="Gemini API Key (can also set via GEMINI_API_KEY environment variable)")
+    parser.add_argument("--api-key", type=str, default=None, help="Gemini API Key (prefer GEMINI_API_KEY environment variable)")
     parser.add_argument("--model", type=str, default=DEFAULT_MODEL, help="Gemini model name")
     parser.add_argument("--delay", type=float, default=1.0, help="Delay in seconds between API requests (to avoid rate limits)")
     
     args = parser.parse_args()
     
-    api_key = args.api_key or os.environ.get("GEMINI_API_KEY")
+    api_key = os.environ.get("GEMINI_API_KEY") or args.api_key
+    if args.api_key and not os.environ.get("GEMINI_API_KEY"):
+        logger.warning("Passing --api-key on the command line is discouraged; prefer the GEMINI_API_KEY environment variable.")
     if not api_key:
-        logger.error("Gemini API key is required. Pass --api-key or set the GEMINI_API_KEY environment variable.")
+        logger.error("Gemini API key is required. Set the GEMINI_API_KEY environment variable.")
         sys.exit(1)
         
     input_path = Path(args.input)
@@ -240,7 +245,7 @@ def main():
                     time.sleep(args.delay)
                     
             except Exception as e:
-                logger.error(f"Failed to label task {task_id}: {e}")
+                logger.error("Failed to label task %s (%s)", task_id, type(e).__name__)
                 # We do not crash so we can save other tasks, but print error
                 continue
                 

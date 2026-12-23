@@ -278,9 +278,9 @@ def build_embeddings_cmd(
     if backend == "qwen3":
         from jobsrec.embeddings.qwen3 import Qwen3EmbeddingBackend
         backend_instance = Qwen3EmbeddingBackend(model_name=model_name, device=device)
-    elif backend == "fake":
-        from tests.test_qwen3_backend_contract import FakeDenseEmbeddingBackend
-        backend_instance = FakeDenseEmbeddingBackend(model_name=model_name)
+    elif backend in {"mock", "fake"}:
+        from jobsrec.embeddings.mock import MockEmbeddingBackend
+        backend_instance = MockEmbeddingBackend(model_name=model_name)
     else:
         raise click.BadParameter(f"Unknown backend: {backend}")
 
@@ -315,13 +315,11 @@ def build_embeddings_cmd(
 @click.option("--job-id", required=True, type=str)
 @click.option("--top-k", default=5, show_default=True, type=int)
 @click.option("--embeddings-dir", required=True, type=click.Path(exists=True, file_okay=False, path_type=Path))
-@click.option("--silver-path", type=click.Path(exists=True, dir_okay=False, path_type=Path), help="Optional silver path.")
 @click.option("--log-level", default="WARNING", show_default=True)
 def recommend_dense_cmd(
     job_id: str,
     top_k: int,
     embeddings_dir: Path,
-    silver_path: Optional[Path],
     log_level: str,
 ) -> None:
     """Return top-k similar jobs using dense embeddings."""

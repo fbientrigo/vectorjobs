@@ -140,6 +140,43 @@ def download_kaggle(raw_dir: Path, dataset: str) -> None:
 # --------------------------------------------------------------------------- #
 # Source: generic public URL (zip / tar.gz)
 # --------------------------------------------------------------------------- #
+def _assert_safe_member(dest_root: Path, member_name: str) -> None:
+    """Reject archive members with absolute paths or '..' escaping dest_root."""
+    member_path = Path(member_name)
+    if (
+        member_path.is_absolute()
+        or member_name.startswith(("/", "\\"))
+        or ".." in member_path.parts
+    ):
+        raise ValueError(f"Unsafe archive member path: {member_name!r}")
+    resolved = (dest_root / member_path).resolve()
+    try:
+        resolved.relative_to(dest_root)
+    except ValueError as exc:
+        raise ValueError(f"Archive member escapes destination: {member_name!r}") from exc
+
+
+def _safe_extract(archive: Path, raw_dir: Path) -> None:
+    dest_root = raw_dir.resolve()
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            for info in zf.infolist():
+                _assert_safe_member(dest_root, info.filename)
+            zf.extractall(dest_root)
+    elif tarfile.is_tarfile(archive):
+        with tarfile.open(archive) as tf:
+            for member in tf.getmembers():
+                _assert_safe_member(dest_root, member.name)
+                if member.issym() or member.islnk():
+                    raise ValueError(f"Refusing link in archive: {member.name!r}")
+            if hasattr(tarfile, "data_filter"):
+                tf.extractall(dest_root, filter="data")
+            else:
+                tf.extractall(dest_root)
+    else:
+        raise SystemExit(f"Unsupported archive format: {archive.name}")
+
+
 def download_url(raw_dir: Path, url: str) -> None:
     archive = raw_dir / Path(url.split("?")[0]).name
     archive.parent.mkdir(parents=True, exist_ok=True)
@@ -153,14 +190,7 @@ def download_url(raw_dir: Path, url: str) -> None:
 
     _retry(fetch)
     print(f"[url] extracting {archive.name}")
-    if zipfile.is_zipfile(archive):
-        with zipfile.ZipFile(archive) as zf:
-            zf.extractall(raw_dir)
-    elif tarfile.is_tarfile(archive):
-        with tarfile.open(archive) as tf:
-            tf.extractall(raw_dir)
-    else:
-        raise SystemExit(f"Unsupported archive format: {archive.name}")
+    _safe_extract(archive, raw_dir)
     archive.unlink(missing_ok=True)
 
 

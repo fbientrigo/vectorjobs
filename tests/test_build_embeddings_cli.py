@@ -48,3 +48,21 @@ def test_build_embeddings_and_recommend_dense_cli(tmp_path: Path):
     assert len(output_json["results"]) <= 2
     for r in output_json["results"]:
         assert r["job_id"] != "1"
+
+    # Unused --silver-path option should not exist on recommend-dense
+    res3 = runner.invoke(main, [
+        "recommend-dense",
+        "--job-id", "1",
+        "--embeddings-dir", str(output_dir),
+        "--silver-path", str(silver_path),
+    ])
+    assert res3.exit_code != 0
+
+
+def test_cli_does_not_import_from_tests() -> None:
+    import inspect
+    import jobsrec.cli as cli_mod
+
+    source = inspect.getsource(cli_mod)
+    assert "from tests." not in source
+    assert "import tests." not in source

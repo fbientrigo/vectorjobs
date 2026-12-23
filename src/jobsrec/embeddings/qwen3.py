@@ -55,7 +55,6 @@ class Qwen3EmbeddingBackend(EmbeddingBackend):
         self._model = SentenceTransformer(
             model_name_or_path=model_name,
             device=self._device,
-            trust_remote_code=True,
         )
 
     @property

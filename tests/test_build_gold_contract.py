@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from pathlib import Path
 
 import pandas as pd
 
+from jobsrec.data.load import build_silver
 from jobsrec.ingest.gold_contract import (
     RETRIEVAL_CORPUS_COLUMNS,
     SKILL_SHARE_COLUMNS,
@@ -119,3 +122,120 @@ def test_build_gold_contract_writes_full_contract(tmp_path):
 
     # 6. temporal confidence is low
     assert manifest["temporal_confidence"] == "low"
+
+
+def _make_chilean_bronze_db(path: Path) -> None:
+    con = sqlite3.connect(path)
+    con.executescript(
+        """
+        create table jobs (
+            id text primary key,
+            title text,
+            company text,
+            location text,
+            description text,
+            status text
+        );
+        create table job_observations (
+            job_id text,
+            crawl_id integer,
+            seen_at timestamp,
+            primary key (job_id, crawl_id)
+        );
+        create table crawl_runs (
+            id integer primary key,
+            started_at timestamp
+        );
+        """
+    )
+    con.executemany(
+        "insert into crawl_runs(id, started_at) values (?, ?)",
+        [(1, "2026-03-20 08:00:00"), (2, "2026-04-05 08:00:00")],
+    )
+    company_rm = "{'denominacion': 'Empresa CL', 'ciudad': 'Santiago', 'provincia': 'Region Metropolitana', 'industria': 'Ingenieria', 'confidencial': False}"
+    con.executemany(
+        "insert into jobs(id, title, company, location, description, status) values (?, ?, ?, ?, ?, ?)",
+        [
+            ("j-1", "Ingeniero en Informática", company_rm, None, "<p>Desarrollo en Python y SQL.</p>", "active"),
+            ("j-2", "Jefe de Construcción", company_rm, None, "<p>Planos en AutoCAD y obra gruesa.</p>", "active"),
+            ("j-3", "Analista de Logística", company_rm, None, "<p>Control de inventario con Excel y SQL.</p>", "active"),
+            ("j-4", "Jefe de Gestión de Operaciones", company_rm, None, "<p>KPIs en Power BI y Excel.</p>", "active"),
+            ("j-5", "Ingeniero Civil Industrial", company_rm, None, "<p>Mejora continua con Python y Excel.</p>", "active"),
+        ],
+    )
+    con.executemany(
+        "insert into job_observations(job_id, crawl_id, seen_at) values (?, ?, ?)",
+        [
+            ("j-1", 1, "2026-03-20 09:00:00"),
+            ("j-2", 1, "2026-03-21 10:00:00"),
+            ("j-3", 2, "2026-04-05 11:00:00"),
+            ("j-4", 2, "2026-04-06 12:00:00"),
+            ("j-5", 2, "2026-04-07 13:00:00"),
+        ],
+    )
+    con.commit()
+    con.close()
+
+
+def test_build_silver_to_gold_contract_end_to_end(tmp_path: Path) -> None:
+    db_path = tmp_path / "jobs.db"
+    silver_dir = tmp_path / "silver"
+    gold_dir = tmp_path / "gold"
+    _make_chilean_bronze_db(db_path)
+
+    silver_result = build_silver(db_path, silver_dir)
+    build_gold_contract(silver_result.output_path, gold_dir, max_rows=50)
+
+    corpus = pd.read_parquet(gold_dir / "retrieval_corpus.parquet")
+    periods = [json.loads(m)["period"] for m in corpus["metadata_json"]]
+    assert "unknown" not in periods
+    assert set(periods) == {"2026-03", "2026-04"}
+
+    skills = pd.read_parquet(gold_dir / "skill_share_by_period.parquet")
+    assert not skills.empty
+    assert "unknown" not in set(skills["period"])
+    assert set(skills["period"]) == {"2026-03", "2026-04"}
+
+    role_families = json.loads((gold_dir / "role_families.json").read_text(encoding="utf-8"))
+    by_id = {f["role_family_id"]: f for f in role_families["role_families"]}
+
+    assert by_id["computing_software"]["posting_count"] == 1
+    assert by_id["computing_software"]["representative_titles"] == ["Ingeniero en Informática"]
+
+    assert by_id["civil_infrastructure"]["posting_count"] == 1
+    assert by_id["civil_infrastructure"]["representative_titles"] == ["Jefe de Construcción"]
+
+    assert by_id["industrial_management"]["posting_count"] == 3
+    assert set(by_id["industrial_management"]["representative_titles"]) == {
+        "Analista de Logística",
+        "Jefe de Gestión de Operaciones",
+        "Ingeniero Civil Industrial",
+    }
+    assert "Ingeniero Civil Industrial" not in by_id["civil_infrastructure"]["representative_titles"]
+
+
+def test_gold_contract_reads_description_text_and_last_seen_at_fallback(tmp_path: Path) -> None:
+    silver = tmp_path / "silver.parquet"
+    pd.DataFrame(
+        [
+            {
+                "job_id": "row-1",
+                "title": "Analista de Logística",
+                "description_text": "Experiencia en SQL y cadena de suministro.",
+                "skills_text": "",
+                "job_card_text": "",
+                "location": "",
+                "company_region": "Region Metropolitana",
+                "first_seen_at": None,
+                "last_seen_at": "2026-04-12T15:30:00Z",
+            }
+        ]
+    ).to_parquet(silver, index=False)
+    out = tmp_path / "out"
+
+    build_gold_contract(silver, out, max_rows=10)
+
+    corpus = pd.read_parquet(out / "retrieval_corpus.parquet")
+    assert "Experiencia en SQL y cadena de suministro." in corpus.loc[0, "text"]
+    metadata = json.loads(corpus.loc[0, "metadata_json"])
+    assert metadata["period"] == "2026-04"

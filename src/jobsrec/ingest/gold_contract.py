@@ -17,6 +17,7 @@ role-family signals are marked ``confidence="low"``.
 from __future__ import annotations
 
 import json
+import unicodedata
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,19 +52,24 @@ SKILL_SHARE_COLUMNS = [
 
 # ponytail: naive substring rules over titles; upgrade to embeddings/clustering
 # if recall matters. First match wins; postings matching none are unassigned.
-# Keywords are Spanish-first: the underlying postings (data/silver/jobs.parquet)
-# are real Chilean job-board listings with Spanish titles, not English ones.
+# Keywords are Spanish-first (diacritics stripped before matching): the
+# underlying postings (data/silver/jobs.parquet) are real Chilean job-board
+# listings. Order matters: industrial_management and computing_software precede
+# civil_infrastructure so Chilean "Ingeniero Civil Industrial" / "Informatico"
+# titles are not misclassified under civil_infrastructure.
 ROLE_FAMILY_RULES: dict[str, dict[str, Any]] = {
-    "civil_infrastructure": {
-        "label": "Ingenieria Civil e Infraestructura",
+    "industrial_management": {
+        "label": "Ingenieria Industrial y Gestion",
         "keywords": [
-            "ingeniero civil",
-            "ingeniera civil",
-            "obra civil",
-            "obras civiles",
-            "construccion",
-            "geotecni",
-            "estructural",
+            "civil industrial",
+            "ingeniero industrial",
+            "ingeniera industrial",
+            "gestion de proyectos",
+            "gestion de operaciones",
+            "operaciones",
+            "logistic",
+            "supply chain",
+            "procesos",
         ],
     },
     "computing_software": {
@@ -81,17 +87,16 @@ ROLE_FAMILY_RULES: dict[str, dict[str, Any]] = {
             "analista de datos",
         ],
     },
-    "industrial_management": {
-        "label": "Ingenieria Industrial y Gestion",
+    "civil_infrastructure": {
+        "label": "Ingenieria Civil e Infraestructura",
         "keywords": [
-            "ingeniero industrial",
-            "ingeniera industrial",
-            "gestion de proyectos",
-            "gestion de operaciones",
-            "operaciones",
-            "logistic",
-            "supply chain",
-            "procesos",
+            "ingeniero civil",
+            "ingeniera civil",
+            "obra civil",
+            "obras civiles",
+            "construccion",
+            "geotecni",
+            "estructural",
         ],
     },
 }
@@ -132,17 +137,48 @@ def _row_location(row: pd.Series) -> str:
     return _clean_str(row.get("location")) or _clean_str(row.get("company_region"))
 
 
-def _period_for(listed_time: Any) -> str:
-    """Month string ``YYYY-MM`` from a Unix-ms timestamp, else ``unknown``."""
-    if listed_time is None or (isinstance(listed_time, float) and pd.isna(listed_time)):
-        return "unknown"
+def _normalize_title(text: str) -> str:
+    """Lowercase and strip diacritics so Spanish accents match ASCII keywords."""
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def _parse_period_value(value: Any) -> str | None:
+    """Parse an ISO timestamp string or legacy Unix-ms number into ``YYYY-MM``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (pd.Timestamp, datetime)):
+        return None if pd.isna(value) else value.strftime("%Y-%m")
+    if pd.api.types.is_number(value):
+        if pd.isna(value):
+            return None
+        try:
+            ts = pd.to_datetime(int(float(value)), unit="ms", utc=True)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return None if pd.isna(ts) else ts.strftime("%Y-%m")
+    text = _clean_str(value)
+    if not text:
+        return None
+    ts = pd.to_datetime(text, utc=True, errors="coerce")
+    if not pd.isna(ts):
+        return ts.strftime("%Y-%m")
     try:
-        ts = pd.to_datetime(int(float(listed_time)), unit="ms", utc=True)
+        ts = pd.to_datetime(int(float(text)), unit="ms", utc=True)
     except (ValueError, TypeError, OverflowError):
+        return None
+    return None if pd.isna(ts) else ts.strftime("%Y-%m")
+
+
+def _period_for(row_or_value: Any) -> str:
+    """Month string ``YYYY-MM`` from ``first_seen_at`` / ``last_seen_at`` / ``listed_time``."""
+    if isinstance(row_or_value, (pd.Series, dict)):
+        for col in ("first_seen_at", "last_seen_at", "listed_time"):
+            period = _parse_period_value(row_or_value.get(col))
+            if period is not None:
+                return period
         return "unknown"
-    if pd.isna(ts):
-        return "unknown"
-    return ts.strftime("%Y-%m")
+    return _parse_period_value(row_or_value) or "unknown"
 
 
 def _row_text(row: pd.Series) -> str:
@@ -154,7 +190,7 @@ def _row_text(row: pd.Series) -> str:
 
     return build_job_card_text(
         title=_clean_str(row.get("title")),
-        description=_clean_str(row.get("description")),
+        description=_clean_str(row.get("description_text")) or _clean_str(row.get("description")),
         experience=_clean_str(row.get("formatted_experience_level")),
         work_type=_clean_str(row.get("formatted_work_type")),
         location=_clean_str(row.get("location")),
@@ -172,7 +208,7 @@ def _build_retrieval_corpus(df: pd.DataFrame) -> pd.DataFrame:
             "work_type": _clean_str(row.get("formatted_work_type")),
             "experience": _clean_str(row.get("formatted_experience_level")),
             "skills": _row_skills(row),
-            "period": _period_for(row.get("listed_time")),
+            "period": _period_for(row),
         }
         rows.append(
             {
@@ -194,7 +230,7 @@ def _build_skill_share(df: pd.DataFrame) -> pd.DataFrame:
     postings_per_period: Counter[str] = Counter()
     evidence: Counter[tuple[str, str]] = Counter()
     for _, row in df.iterrows():
-        period = _period_for(row.get("listed_time"))
+        period = _period_for(row)
         postings_per_period[period] += 1
         for skill in set(_row_skills(row)):
             evidence[(period, skill)] += 1
@@ -229,9 +265,9 @@ def _build_role_families(df: pd.DataFrame) -> dict[str, Any]:
 
     for _, row in df.iterrows():
         title = _clean_str(row.get("title"))
-        title_lc = title.lower()
+        title_norm = _normalize_title(title)
         for fam_id, rule in ROLE_FAMILY_RULES.items():
-            if any(kw in title_lc for kw in rule["keywords"]):
+            if any(kw in title_norm for kw in rule["keywords"]):
                 bucket = acc[fam_id]
                 bucket["count"] += 1
                 if title and title not in bucket["titles"]:
